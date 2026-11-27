@@ -736,11 +736,9 @@ class NativeProbe:
             run = subprocess.run([
                 "curl", "--disable", "--ipv4", "--silent", "--show-error", "--fail", "--noproxy", "",
                 "--proxy", "http://127.0.0.1:" + str(port), "--max-time", str(budget),
-                # curl's connect timeout only covers the loopback socket to
-                # the kernel (milliseconds). The node's own dial is bounded
-                # by --max-time; keep this short so a stuck controller is
-                # visible instead of eating the whole budget.
-                "--connect-timeout", str(min(4, budget)), "--proto", "=https",
+                # curl counts the target TLS handshake in its connect phase,
+                # including proxied HTTPS. Preserve this attempt's full budget.
+                "--connect-timeout", str(budget), "--proto", "=https",
                 "--max-filesize", "65536",
                 "--output", path, "--write-out", "%{http_version} %{ssl_verify_result} %{time_total}",
                 TRACE_URL,

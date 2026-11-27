@@ -8,6 +8,7 @@ import socket
 import socketserver
 import sys
 import threading
+import time
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -30,6 +31,8 @@ class TraceRelay(socketserver.StreamRequestHandler):
         with socket.create_connection(("www.cloudflare.com", 443), timeout=10) as upstream:
             self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             self.wfile.flush()
+            if self.server.handshake_delay:
+                time.sleep(self.server.handshake_delay)
             sockets = [self.connection, upstream]
             while True:
                 ready, _, _ = select.select(sockets, [], [], 20)
@@ -47,9 +50,14 @@ def main():
     """Verify merged aliases and own-egress rejection with the supplied kernel."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernel", required=True)
+    parser.add_argument("--handshake-delay", type=float, default=0,
+                        help="Delay TLS relay by 0-10 seconds to exercise a full-budget retry")
     arguments = parser.parse_args()
+    if not 0 <= arguments.handshake_delay <= 10:
+        parser.error("--handshake-delay must be between 0 and 10 seconds")
     server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), TraceRelay)
     server.daemon_threads = True
+    server.handshake_delay = arguments.handshake_delay
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -70,7 +78,8 @@ def main():
         assert runner.suppressed == 1, "shared own-egress leak was not rejected once"
         print(json.dumps({"status": "PASS", "sources": 2, "alive_aliases": 2,
                           "trace_attempts": traced.call_count, "saved_first_round": 1,
-                          "own_egress_rejected": True, "live_tls_and_curl": True}))
+                          "own_egress_rejected": True, "live_tls_and_curl": True,
+                          "handshake_delay_s": arguments.handshake_delay}))
         return 0
     finally:
         server.shutdown()

@@ -87,7 +87,9 @@ shared kernel retains the existing per-source recovery path.
 
 Each bounded thread now runs a short trace and, on failure, its full-budget
 retry immediately. This removes the all-lanes first-pass barrier while keeping
-the same budgets and never retrying a DIRECT leak. Immutable graph closure and
+the same budgets and never retrying a DIRECT leak. Curl's connection timeout
+matches each attempt's budget because it includes the target TLS handshake;
+a full retry is not capped at four seconds. Immutable graph closure and
 dial-server snapshots avoid repeated dependency walks; returned collections are
 copies. Geolocation prefetch batches all measured source exits before formatting.
 Its completed metadata cache coalesces concurrent requests for the same exit;
