@@ -30,6 +30,7 @@ from __future__ import annotations
 import concurrent.futures
 import ipaddress
 import json
+import logging
 import os
 import re
 import threading
@@ -226,9 +227,11 @@ LOOKUP_ON = os.environ.get("PROBE_GEO_LOOKUP", "0") == "1"
 IPWHO_BUDGET = int(os.environ.get("PROBE_IPWHO_BUDGET", "600"))
 _TIMEOUT = float(os.environ.get("PROBE_GEO_TIMEOUT", "6"))
 
-#: Cumulative wall seconds spent in geolocation lookups (diagnostic for the
-#: run summary's ``timings.geo_s``). prefetch runs on the probe's main thread.
+#: Cumulative geolocation wall seconds summed across prefetch callers.
+#: Overlapping calls are counted separately in timings.geo_s.
 PREFETCH_SECONDS = 0.0
+_PREFETCH_LOCK = threading.Lock()
+_GEO_LOG = logging.getLogger(__name__)
 
 
 def _flag(cc):
@@ -511,6 +514,7 @@ class AsnDb:
 
 ASN_DB_PATH = os.environ.get("PROBE_ASN_CSV", "").strip()
 _ASN_DB = AsnDb(ASN_DB_PATH)
+_ASN_DB_LOCK = threading.Lock()
 
 
 def _ASN_DB_PATH_WANTED():
@@ -524,116 +528,155 @@ def asn_db_status():
             "v6": len(_ASN_DB.v6 or []), "error": _ASN_DB.error}
 
 
+def _provider_result(future, source, default):
+    """Return provider metadata or a logged field-level failure default."""
+    try:
+        return future.result()
+    except Exception as error:
+        _GEO_LOG.warning("geolocation %s unavailable (%s)",
+                         source, type(error).__name__)
+        return default
+
+
+def _merge_geo(fallback, cymru, local, ipapi, ipwho):
+    """Return final metadata; Cymru's registry country never enters the vote."""
+    cy_asn, _cy_cc = cymru
+    db_asn, db_org = local
+    entry = _blank()
+    entry["asn"] = cy_asn or db_asn or ipapi.get("asn") or ipwho.get("asn") or 0
+    entry["cc"] = _majority([("trace", (fallback or "").upper()),
+                              ("ipapi", ipapi.get("cc")),
+                              ("ipwho", ipwho.get("cc"))])
+    # DB-IP organization remains usable when both online geo APIs are blocked.
+    org_raw = ipapi.get("asname") or ipwho.get("org") or db_org or ""
+    entry["org"] = _org_brand(org_raw, entry["asn"])
+    entry["city"] = (ipapi.get("city")
+                     or CITY_ZH.get(ipwho.get("city", ""), "")
+                     or ipwho.get("city", ""))
+    entry["region"] = ipapi.get("region") or ipwho.get("region") or ""
+    entry["zone"] = ipwho.get("zone") or ipwho.get("district") or ""
+    entry["country"] = ipwho.get("country") or ""
+    return entry
+
+
 class Resolver:
-    """Per-exit-IP geolocation cache. One exit costs one lookup set."""
+    """Completed metadata cache with one shared lookup per exit IP."""
 
     def __init__(self):
+        """Create an empty completed cache and pending lookup map."""
         self._cache = {}
+        self._pending = {}
         self._lock = threading.Lock()
 
     def clear(self):
+        """Clear completed metadata; lookups already running can still finish."""
         with self._lock:
             self._cache.clear()
 
     def prefetch(self, items):
-        """items: [(exit_ip, fallback_cc)]. Missing/failed lookups degrade only."""
+        """Load unique exits, waiting only for duplicate in-flight IPs."""
         global PREFETCH_SECONDS
         started = time.monotonic()
         try:
             self._prefetch(items)
         finally:
-            PREFETCH_SECONDS += time.monotonic() - started
+            with _PREFETCH_LOCK:
+                PREFETCH_SECONDS += time.monotonic() - started
 
     def _prefetch(self, items):
-        wanted = {}
-        for ip, cc in items:
-            if ip and ip not in self._cache:
-                wanted[ip] = cc
-        if not wanted:
-            return
+        """Claim missing IPs, publish only complete entries, and join claims."""
+        requested = {ip: cc for ip, cc in items if ip}
+        wanted, owned, waiting = {}, {}, []
         with self._lock:
-            for ip, cc in wanted.items():
-                self._cache[ip] = _blank(cc)
+            for ip, cc in requested.items():
+                if ip in self._cache:
+                    continue
+                future = self._pending.get(ip)
+                if future is None:
+                    future = concurrent.futures.Future()
+                    self._pending[ip] = future
+                    wanted[ip] = cc
+                    owned[ip] = future
+                else:
+                    waiting.append(future)
+        if wanted:
+            can_cache = True
+            try:
+                completed = self._lookup(wanted)
+            except Exception as error:
+                _GEO_LOG.warning("geolocation batch unavailable (%s)",
+                                 type(error).__name__)
+                completed = {ip: _blank(cc) for ip, cc in wanted.items()}
+                can_cache = False
+            except BaseException as error:
+                # Release every claim even if its owner is interrupted.
+                with self._lock:
+                    for ip, future in owned.items():
+                        self._pending.pop(ip)
+                        future.set_exception(error)
+                raise
+            with self._lock:
+                if can_cache:
+                    self._cache.update(completed)
+                for ip, future in owned.items():
+                    self._pending.pop(ip)
+                    future.set_result(completed[ip])
+        for future in waiting:
+            future.result()
+
+    def _lookup(self, wanted):
+        """Combine offline ASN and concurrent providers into complete entries."""
         if not LOOKUP_ON:
-            return
+            return {ip: _blank(cc) for ip, cc in wanted.items()}
         ips = list(wanted)
         local = {}
         if _ASN_DB_PATH_WANTED():
-            _ASN_DB.load()
-            for ip in ips:
-                hit = _ASN_DB.lookup(ip)
-                if hit[0]:
-                    local[ip] = hit
-        cymru, ipapi, ipwho = {}, {}, {}
-        # The local dump already answered the ASN for these exits; Cymru is
-        # the RIR-authoritative source but costs one DoH round trip per IP,
-        # so it is only queried for addresses the dump does not cover.
-        cymru_ips = [ip for ip in ips if ip not in local] if local else ips
+            try:
+                with _ASN_DB_LOCK:
+                    _ASN_DB.load()
+                for ip in ips:
+                    result = _ASN_DB.lookup(ip)
+                    if result[0]:
+                        local[ip] = result
+            except Exception as error:
+                _GEO_LOG.warning("geolocation ASN database unavailable (%s)",
+                                 type(error).__name__)
 
-        def _cy(ip):
-            return ip, cymru_asn_cc(ip)
+        cymru_ips = [ip for ip in ips if ip not in local]
+        # Give the independent batch API a slot without reducing DoH parallelism.
+        workers = min(16, len(cymru_ips)) + 1
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            batch = pool.submit(_ipapi_batch, ips)
+            queries = {ip: pool.submit(cymru_asn_cc, ip) for ip in cymru_ips}
+            ipapi = _provider_result(batch, "ip-api", {}) or {}
+            cymru = {ip: _provider_result(query, "Cymru", (0, "")) or (0, "")
+                     for ip, query in queries.items()}
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(cymru_ips) or 1)) as pool:
-            for ip, result in pool.map(_cy, cymru_ips):
-                if result and (result[0] or result[1]):
-                    cymru[ip] = result
-        try:
-            ipapi = _ipapi_batch(ips)
-        except Exception:
-            ipapi = {}
-        # ipwho.is is the only per-IP HTTPS call left: ip-api (batch) and the
-        # dump already cover cc/asn/org, so only the gaps pay for it. A fully
-        # answered exit loses only its zone-level naming discriminator.
-        gaps = [ip for ip in ips
-                if not (ipapi.get(ip) or {}).get("cc")
+        gaps = [ip for ip in ips if not (ipapi.get(ip) or {}).get("cc")
                 or not (ipapi.get(ip) or {}).get("asname")]
-        remaining = [min(IPWHO_BUDGET, len(gaps))]
+        # Preselect inputs so worker threads never race on a shared budget.
+        gaps = gaps[:max(0, IPWHO_BUDGET)]
+        if gaps:
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(8, len(gaps))) as pool:
+                queries = {ip: pool.submit(_ipwho, ip) for ip in gaps}
+                ipwho = {ip: _provider_result(query, "ipwho", {}) or {}
+                         for ip, query in queries.items()}
+        else:
+            ipwho = {}
 
-        def _who(ip):
-            if remaining[0] <= 0:
-                return ip, None
-            remaining[0] -= 1
-            return ip, _ipwho(ip)
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(gaps) or 1)) as pool:
-            for ip, result in pool.map(_who, gaps):
-                if result:
-                    ipwho[ip] = result
-        with self._lock:
-            for ip in ips:
-                entry = self._cache.setdefault(ip, _blank())
-                fallback = wanted.get(ip, "")
-                cy_asn, cy_cc = cymru.get(ip, (0, ""))
-                db_asn, db_org = local.get(ip, (0, ""))
-                pa, wh = ipapi.get(ip, {}), ipwho.get(ip, {})
-                # Cymru is RIR-authoritative; the local monthly dump is the
-                # offline fallback and also covers IPv6 that a blocked DoH
-                # endpoint would otherwise lose.
-                entry["asn"] = (cy_asn or db_asn or pa.get("asn")
-                                or wh.get("asn") or 0)
-                entry["cc"] = _majority([("trace", (fallback or "").upper()),
-                                         ("ipapi", pa.get("cc")),
-                                         ("ipwho", wh.get("cc"))])
-                # Brand resolution must not depend on the online APIs: on a
-                # NAT/shared egress ip-api (403) and ipwho (timeout) routinely
-                # fail, and the old chain then saw no asname/org at all. The
-                # offline DB-IP dump already gave us db_org for that ASN, so
-                # feed it into the brand resolver as the authoritative fallback.
-                # Without this, an ASN we KNOW is "CGI GLOBAL LIMITED" degraded
-                # to the bare "AS56971" that users flagged as a defect.
-                org_raw = (pa.get("asname") or wh.get("org") or db_org or "")
-                entry["org"] = _org_brand(org_raw, entry["asn"])
-                entry["city"] = (pa.get("city")
-                                 or CITY_ZH.get(wh.get("city", ""), "")
-                                 or wh.get("city", ""))
-                entry["region"] = pa.get("region") or wh.get("region") or ""
-                entry["zone"] = wh.get("zone") or wh.get("district") or ""
-                entry["country"] = wh.get("country") or ""
+        return {ip: _merge_geo(wanted[ip], cymru.get(ip, (0, "")),
+                              local.get(ip, (0, "")), ipapi.get(ip, {}),
+                              ipwho.get(ip, {})) for ip in ips}
 
     def entry(self, ip, fallback_cc=""):
+        """Return an isolated entry copy, waiting for any in-flight result."""
         with self._lock:
             value = self._cache.get(ip)
-        return dict(value) if value else _blank(fallback_cc)
+            if value is not None:
+                return dict(value)
+            pending = self._pending.get(ip)
+        return dict(pending.result()) if pending is not None else _blank(fallback_cc)
 
     def display(self, ip, fallback_cc=""):
         """``flag+country-brand-city``. Never emits Unknown-Unknown chains."""

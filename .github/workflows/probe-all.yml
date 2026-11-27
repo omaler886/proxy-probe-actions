@@ -25,62 +25,93 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0, node24
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
       - name: Install dependency and run unit tests
         run: |
-          python -m pip install --disable-pip-version-check PyYAML==6.0.3
+          python -m pip install --disable-pip-version-check -r requirements.txt
           python -m unittest discover -s tests -v
-      - name: Report host IPv6 capability
+      - name: Report pure IPv4 policy
         run: |
-          set -euo pipefail
-          # The runner's IPv6 reachability decides whether a v6-bound node can
-          # be judged at all. Record the verdict instead of assuming it: an
-          # unreachable node must never be published as dead.
-          python - <<'PY'
-          import json, sys
-          sys.path.insert(0, 'scripts')
-          from actions_probe_all import host_ipv6_capable
-          print('host_ipv6_capable=' + json.dumps(host_ipv6_capable()))
-          PY
-          ip -6 addr show scope global || true
-          ip -6 route show default || true
+          printf '%s\n' 'ip_policy=ipv4_only' 'ipv6_enabled=false' 'unmapped_ipv6=unverifiable'
+      - name: Restore pinned mihomo archive cache
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ${{ runner.temp }}/mihomo-cache
+          key: mihomo-v1.19.29-${{ runner.os }}-${{ runner.arch }}
       - name: Install pinned kernel
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/bin"
-          curl --fail --silent --show-error --location --retry 3 \
-            https://github.com/MetaCubeX/mihomo/releases/download/v1.19.29/mihomo-linux-amd64-v1.19.29.gz \
-            -o "$RUNNER_TEMP/bin/mihomo.gz"
-          echo "60de76a35a6cbf7b4fa4a20f5c257c24345d1d635ab1aa3877022a1997ef413c  $RUNNER_TEMP/bin/mihomo.gz" | sha256sum --check --status
-          gzip -dc "$RUNNER_TEMP/bin/mihomo.gz" > "$RUNNER_TEMP/bin/mihomo"
+          mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/mihomo-cache"
+          cached="$RUNNER_TEMP/mihomo-cache/mihomo-v1.19.29-linux-amd64.gz"
+          archive_hash="60de76a35a6cbf7b4fa4a20f5c257c24345d1d635ab1aa3877022a1997ef413c"
+          if ! echo "$archive_hash  $cached" | sha256sum --check --status; then
+            curl --fail --silent --show-error --location --retry 3 \
+              https://github.com/MetaCubeX/mihomo/releases/download/v1.19.29/mihomo-linux-amd64-v1.19.29.gz \
+              -o "$RUNNER_TEMP/bin/mihomo.gz"
+            echo "$archive_hash  $RUNNER_TEMP/bin/mihomo.gz" | sha256sum --check --status
+            install -m 600 "$RUNNER_TEMP/bin/mihomo.gz" "$cached"
+          fi
+          gzip -dc "$cached" > "$RUNNER_TEMP/bin/mihomo"
           chmod 700 "$RUNNER_TEMP/bin/mihomo"
           "$RUNNER_TEMP/bin/mihomo" -v
+      - name: Select monthly ASN database key
+        id: asn-db
+        run: |
+          echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+          echo "previous=$(date -u -d "$(date -u +%Y-%m-01) -1 month" +%Y-%m)" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/asndb-cache"
+      - name: Restore monthly ASN database cache
+        id: asn-cache
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ${{ runner.temp }}/asndb-cache
+          key: dbip-asn-${{ runner.os }}-${{ steps.asn-db.outputs.month }}
+          restore-keys: |
+            dbip-asn-${{ runner.os }}-
       - name: Fetch local ASN database
+        id: asn-download
         shell: bash
         run: |
           set -euo pipefail
-          # DB-IP ASN lite (CC-BY): plain CSV, IPv4 + IPv6, no API key, no rate
-          # limit. This is the offline ASN layer; a blocked DoH endpoint or a
-          # throttled ip-api must not cost us the ASN segment of every name.
-          month="$(date -u +%Y-%m)"
+          month="${{ steps.asn-db.outputs.month }}"
+          previous="${{ steps.asn-db.outputs.previous }}"
           url="https://download.db-ip.com/free/dbip-asn-lite-${month}.csv.gz"
           mkdir -p "$RUNNER_TEMP/asndb"
-          if ! curl --fail --silent --show-error --location --retry 3 --max-time 300 \
-                 "$url" -o "$RUNNER_TEMP/asndb/asn.csv.gz"; then
-            prev="$(date -u -d '1 month ago' +%Y-%m)"
-            curl --fail --silent --show-error --location --retry 3 --max-time 300 \
-              "https://download.db-ip.com/free/dbip-asn-lite-${prev}.csv.gz" \
-              -o "$RUNNER_TEMP/asndb/asn.csv.gz"
+          cached="$RUNNER_TEMP/asndb-cache/dbip-asn-${month}.csv.gz"
+          resolved_month="$month"
+          if [[ -s "$cached" ]] && gzip -t "$cached"; then
+            cp "$cached" "$RUNNER_TEMP/asndb/asn.csv.gz"
+          else
+            if curl --fail --silent --show-error --location --retry 3 --max-time 300 \
+                    "$url" -o "$RUNNER_TEMP/asndb/asn.csv.gz"; then
+              :
+            else
+              cached="$RUNNER_TEMP/asndb-cache/dbip-asn-${previous}.csv.gz"
+              resolved_month="$previous"
+              if [[ -s "$cached" ]] && gzip -t "$cached"; then
+                cp "$cached" "$RUNNER_TEMP/asndb/asn.csv.gz"
+              else
+                curl --fail --silent --show-error --location --retry 3 --max-time 300 \
+                  "https://download.db-ip.com/free/dbip-asn-lite-${previous}.csv.gz" \
+                  -o "$RUNNER_TEMP/asndb/asn.csv.gz"
+              fi
+            fi
           fi
-          # Sanity: the dump is a headerless "start,end,asn,org" CSV. Reject an
-          # HTML error page or a truncated download before it poisons ASN naming.
-          # Decompress to a regular file first: `gzip -dc | head` makes gzip die
-          # on SIGPIPE, which fails the step under `set -o pipefail`.
+          # Validate complete gzip integrity and the CSV shape before caching.
           gzip -dc "$RUNNER_TEMP/asndb/asn.csv.gz" > "$RUNNER_TEMP/asndb/asn.csv"
           head -n 2 "$RUNNER_TEMP/asndb/asn.csv"
           test "$(head -n 1 "$RUNNER_TEMP/asndb/asn.csv" | awk -F, '{print NF}')" -ge 4
-          # Feed the plain CSV to the resolver (also avoids re-gzip on each run).
+          install -m 600 "$RUNNER_TEMP/asndb/asn.csv.gz" "$cached"
           echo "PROBE_ASN_CSV=$RUNNER_TEMP/asndb/asn.csv" >> "$GITHUB_ENV"
+          echo "cache-key=dbip-asn-${{ runner.os }}-${resolved_month}" >> "$GITHUB_OUTPUT"
+      - name: Save validated ASN database month
+        if: steps.asn-download.outputs.cache-key != steps.asn-cache.outputs.cache-matched-key
+        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ${{ runner.temp }}/asndb-cache
+          key: ${{ steps.asn-download.outputs.cache-key }}
       - name: Verify Gist read access before spending measurement time
         env:
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
@@ -103,23 +134,6 @@ jobs:
               print('gist_preflight_error=' + type(exc).__name__)
               raise SystemExit(2)
           PY
-      - name: Materialize the IPv6 helper credentials
-        shell: bash
-        env:
-          V6_HELPER_KEY: ${{ secrets.V6_HELPER_KEY }}
-          V6_HELPER_KNOWN_HOSTS: ${{ secrets.V6_HELPER_KNOWN_HOSTS }}
-        run: |
-          set -euo pipefail
-          umask 077
-          test -n "$V6_HELPER_KEY"
-          test -n "$V6_HELPER_KNOWN_HOSTS"
-          mkdir -p "$RUNNER_TEMP/v6"
-          printf '%s\n' "$V6_HELPER_KEY" > "$RUNNER_TEMP/v6/id_ed25519"
-          chmod 600 "$RUNNER_TEMP/v6/id_ed25519"
-          printf '%s\n' "$V6_HELPER_KNOWN_HOSTS" > "$RUNNER_TEMP/v6/known_hosts"
-          chmod 600 "$RUNNER_TEMP/v6/known_hosts"
-          echo "PROBE_V6_SSH_KEY=$RUNNER_TEMP/v6/id_ed25519" >> "$GITHUB_ENV"
-          echo "PROBE_V6_SSH_KNOWN_HOSTS=$RUNNER_TEMP/v6/known_hosts" >> "$GITHUB_ENV"
       - name: Measure all original sources and publish Gist
         env:
           SUBSTORE_BASE: ${{ secrets.SUBSTORE_BASE }}
@@ -131,6 +145,8 @@ jobs:
           # 一个 secret 装下所有「源名 -> 凭据」的 JSON map，以后加源只改这个
           # secret 的值，workflow 和代码都不用动。未设置时为空串=无行为变化。
           SOURCE_SECRETS_JSON: ${{ secrets.SOURCE_SECRETS_JSON }}
+          # Optional explicit IPv6-entry to IPv4-entry mappings; never logged.
+          PROBE_IPV4_MAP_JSON: ${{ secrets.PROBE_IPV4_MAP_JSON }}
           MIHOMO_BIN: ${{ runner.temp }}/bin/mihomo
           PROBE_OUTPUT_DIR: ${{ runner.temp }}/probe-output
           # Tracing is I/O bound (one short curl per node against one shared
@@ -156,21 +172,10 @@ jobs:
           # pass: the prefilter must never be stricter than the measurement it
           # replaces, or the slow-but-alive tail is silently dropped.
           PROBE_DELAY_RETRY_MS: '15000'
-          # Identical connection definitions inside one source share one dial;
-          # the verdict is replicated to every duplicate label.
+          # Identical full connections share one dial within this kernel,
+          # including cross-source aliases; every round remeasures them.
           PROBE_DEDUPE: '1'
           PROBE_SOURCES_JSON: ${{ inputs.sources_json }}
-          # IPv6-bound nodes cannot be dialled from an IPv4-only runner. The
-          # helper is a host with a real global IPv6 route; it settles exactly
-          # those nodes over one SSH session and returns verdicts. The runner
-          # stays the only writer of the Gist.
-          PROBE_V6_HELPER: ${{ secrets.V6_HELPER_HOST }}
-          PROBE_V6_SSH_PORT: ${{ secrets.V6_HELPER_PORT }}
-          PROBE_V6_SSH_USER: ${{ secrets.V6_HELPER_USER }}
-          PROBE_V6_MIHOMO: /opt/probe-v6/bin/mihomo
-          # The helper now measures all v6 roots through one kernel, so the
-          # dial pool is the limit rather than 38 kernel starts.
-          PROBE_V6_WORKERS: '48'
         run: |
           set -euo pipefail
           umask 077

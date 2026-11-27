@@ -5,8 +5,8 @@ Public execution repository. This tree is world-readable by design: subscription
 ## Pipeline
 
 1. Read original subscriptions from Sub-Store (`GET` only). Exclude generated `probe-*`, `chain-*`, `rust-*`, `测活-DMIT`, and `官方可用` sources to avoid feedback loops.
-2. Use native mihomo on the GitHub-hosted Ubuntu runner. Validate each node with its full dialer dependency closure; never strip a required dialer into a direct connection.
-3. Request `https://www.cloudflare.com/cdn-cgi/trace` through a node-specific loopback HTTP listener, with certificate validation and no direct fallback. Only a successful trace with a global `ip` and valid `loc` counts as alive. Every node gets a short first pass (a 1KB trace that needs longer is unusable); only failures spend the full timeout in a second pass, so a dead node costs fast+full instead of full+full. IPv6-bound nodes are settled by the helper host in parallel with the runner's own round.
+2. Use native mihomo with a pure IPv4 runtime on the GitHub-hosted Ubuntu runner. Validate each node with its full dialer dependency closure; never strip a required dialer into a direct connection.
+3. Request `https://www.cloudflare.com/cdn-cgi/trace` through a node-specific loopback HTTP listener, with certificate validation and no direct fallback. Only a successful trace with a global `ip` and valid `loc` counts as alive. Every node gets a short first pass (a 1KB trace that needs longer is unusable); only failures spend the full timeout in a second pass, so a dead node costs fast+full instead of full+full. Curl requests the trace domain with `--ipv4`; the response supplies the measured exit IP. An IPv6 entry literal is used only after an explicit mapping to its known IPv4 entry.
 4. Rename from source/country/protocol/exit hash/connection fingerprint. Timing is not embedded in names.
 5. For **GlaDOS only**, group successful nodes by actual trace exit IP. For a duplicate-exit group prefer Shadowsocks (`ss`); if the group has no SS, keep one deterministic member. A unique exit is retained regardless of protocol (including AnyTLS/Trojan). This is NOT a global SS-only filter. Other sources keep their protocols and are not collapsed by exit.
 6. PATCH fixed files in the existing secret Gist. Retain unrelated Gist files. Same YAML content produces no new revision. GitHub Gist PATCH rejects `If-Match` (HTTP 400); instead serialize this workflow and recheck the managed-file snapshot before writing. This is not server-side atomic compare-and-swap: never add a second writer for these managed filenames.
@@ -15,8 +15,8 @@ Public execution repository. This tree is world-readable by design: subscription
 
 A source is **not** frozen as a whole when it fails. Each round records how many
 of its nodes were actually dialled (`measured`), how many were unusable
-configuration (`invalid`) and how many could not be judged because the host
-cannot reach IPv6 (`unverifiable`). A node counts as dead **only** when this
+configuration (`invalid`) and how many could not be judged because an IPv6
+entry has no explicit IPv4 mapping (`unverifiable`). A node counts as dead **only** when this
 round dialled it and the attempt failed.
 
 | Round result | Artifact |
@@ -28,7 +28,7 @@ round dialled it and the attempt failed.
 | source could not be fetched | kept (nothing was proven) |
 | **no node could be dialled** (every root rejected by kernel validation) | kept (`not_dialled`); `unproven_rounds` advances, `bad_streak` does not |
 | nodes hang off a dead or unmeasured front (`uses_front`) | kept (`front_unproven`); the front is measured once per round so this is attributable |
-| nodes need IPv6 the host cannot reach | kept (unverifiable, never scored dead) |
+| IPv6 entry or front has no explicit IPv4 mapping | kept (unverifiable, never scored dead) |
 | a retained artifact is unparsable (`proxies: null`, truncated) | quarantined and deleted on the same PATCH instead of blocking the round |
 
 `bad_streak` in `manifest.json` is the consecutive-round counter that drives the
@@ -42,7 +42,7 @@ noise.
 
 A held source keeps its previous body until the missing nodes can be judged
 again. That is deliberately conservative: a source with an unmeasurable member
-will not shrink while the host (or the helper) cannot judge it, because the
+will not shrink while the pure IPv4 runtime cannot judge it, because the
 alternative is deleting a node for a limitation of the observer.
 
 
@@ -77,33 +77,71 @@ the real workload, a safe configuration (a failed 3s probe retried at curl's
 full 15s budget) cost more wall time than it saved once kernels were merged:
 121.4s vs 81.7s of measurement, with no additional alive nodes.
 
-Measurement itself is de-duplicated twice: identical connection definitions
-inside one source share a single dial (the verdict is replicated to every
-duplicate label), and independent sources share one kernel instead of one
-kernel per source. A shared kernel that fails falls back to one kernel per
-source automatically.
+Measurement reuses identical complete connection definitions within one
+kernel batch, including aliases in different sources. The resolved dialer/group
+closure participates in the fingerprint, so different chains never share a dial.
+Success, invalid, unverifiable and prefilter results are mapped back to every
+source label. This evidence is discarded after the call: every new round still
+dials all distinct connections. Independent sources share a kernel; a failed
+shared kernel retains the existing per-source recovery path.
 
-Before measuring, the probe records the runner's own egress address with one
-direct trace. A node that reports that address never carried the request (a
-configuration bug or a silent DIRECT fallback); such a trace is counted in
-`direct_leak` and never counts as a measured alive node.
+Each bounded thread now runs a short trace and, on failure, its full-budget
+retry immediately. This removes the all-lanes first-pass barrier while keeping
+the same budgets and never retrying a DIRECT leak. Immutable graph closure and
+dial-server snapshots avoid repeated dependency walks; returned collections are
+copies. Geolocation prefetch batches all measured source exits before formatting.
+Its completed metadata cache coalesces concurrent requests for the same exit;
+independent Cymru and ip-api lookups run in parallel. IPWHO inputs are selected
+before threads start, keeping each batch within its configured request budget.
+Metadata remains memory-only and is never reused as proof of proxy health.
+
+Actions caches hold only the pinned, SHA-256-verified mihomo archive, public
+monthly ASN archives, and pip downloads. Restored archives are validated before
+use. Subscriptions, measurements, credentials and exit-IP metadata never enter
+Actions caches. A missing monthly ASN dump may use the previous month, while the
+next run still retries the current month.
+
+Run the deterministic offline comparison with `python tools/benchmark_probe.py`.
+It reports three-sample medians with simulated fixed network delays; these are
+regression/performance evidence, not a claim about live subscription wall time.
+
+Before measuring, the probe records the runner's own IPv4 egress address
+with a proxy-free `curl --ipv4` trace. If a verified IPv4 baseline cannot be
+obtained, the round stops with `runner_baseline_failure` before dialing nodes.
+A node that reports that address is counted in `direct_leak` and never counts
+as a measured alive node. Kernel startup waits for both the controller and all
+node listener sockets within one shared 15-second deadline, preventing a
+listener startup race from being scored as node failure.
 
 
 ## Trigger / cadence
 
 Actions → **All subscription probes** → Run workflow. The optional `sources_json` input accepts a JSON list (for example `["ikunkun","pokenmen","健康中心","prologue","233pio","saki","glados"]`); duplicates are removed. An empty input keeps the full-source schedule. Scheduled every six hours at minute 23 (UTC), with one run at a time. GitHub scheduled execution is best effort and may be delayed.
 
-**IPv6 is a host capability, not a node property.** GitHub-hosted runners have
-no global IPv6 route, so a node whose server address (or whose front's address)
-is an IPv6 literal cannot be dialled there. Such a node is reported as
-`unverifiable`, never as dead, and the round summary records the host verdict in
-`ipv6`. A v6-bound node is only measured when the probe runs on an IPv6-capable
-host. Runner location/reachability is also different from HK/CN/LXC; a
-location-restricted node may fail from GitHub even when reachable elsewhere.
+**The runtime is pure IPv4.** Trace requests use `curl --ipv4` against the
+trace domain, mihomo runs with `ipv6: false`, and exported proxies carry
+`ip-version: ipv4`. Host IPv6 capability and legacy overrides cannot enable
+IPv6. No IPv6 helper, helper SSH session or helper credential is used.
+
+An IPv6 entry literal (including a required front) can be replaced only by
+an explicitly known IPv4 entry: the optional private `PROBE_IPV4_MAP_JSON`
+mapping or supported mapping metadata in existing Sub-Store Script Operators.
+The replacement preserves the original port, protocol, SNI and other TLS or
+transport settings. Mapping does not prove availability or authorize an
+arbitrary alternative address. Unmapped IPv6 entries remain `unverifiable`,
+are never dialled, and never count as dead. Ambiguous operator map entries are
+excluded, and the sanitized round summary reports their `mapping_conflicts`
+count. Conflicting explicit JSON mappings fail validation before network use.
+
+After mapping, the proxy must still carry a successful HTTPS trace request
+to the domain. The response's public exit IP is the measurement evidence;
+the mapped entry address is never substituted for the exit. Runner location
+and reachability can still differ from other networks.
 
 ## Secrets
 
 - `SUBSTORE_BASE`: complete Sub-Store backend base URL, stored only as an Actions Secret.
+- `PROBE_IPV4_MAP_JSON`: optional private JSON mapping of known IPv6 entries to IPv4 entries; omit when no supplemental mapping is needed. Never print its contents.
 - `GIST_TOKEN`: dedicated token with Gist access, stored only as an Actions Secret.
 - `GIST_ID`: the target Gist id, stored only as an Actions Secret. Treat it as sensitive — it is the only thing standing between the subscription and the world.
 
@@ -120,6 +158,10 @@ A source that needs its own credential (auth header, token query parameter, or a
 - `mihomo-alive.yaml`: fixed merged subscription (no per-run names).
 - `source-<sha256(source-name)>.yaml`: one stable file per source.
 - `manifest.json`: source names and counts, digest, and previous-result preservation flags.
+
+Current-round node/exit records are written privately to
+`PROBE_OUTPUT_DIR/exit-ips.json` with mode `0600`. They contain the exit reported
+by curl, never a substituted entry address. This file is not published or cached.
 
 No subscription/config files are uploaded as Actions artifacts or caches. Temporary runner storage is destroyed at job teardown. Logs contain aggregate counts only.
 

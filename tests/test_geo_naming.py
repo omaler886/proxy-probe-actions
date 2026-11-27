@@ -4,10 +4,13 @@
 Run: python -m unittest discover -s tests -v
 No network: PROBE_GEO_LOOKUP stays unset, every provider is stubbed.
 """
+import concurrent.futures
 import importlib.util
 import sys
+import threading
 from pathlib import Path
 import unittest
+from unittest import mock
 
 PATH = Path(__file__).resolve().parents[1] / "scripts" / "geo_naming.py"
 SPEC = importlib.util.spec_from_file_location("geo_naming", PATH)
@@ -184,6 +187,246 @@ class OfflinePrefetchTests(unittest.TestCase):
             g.cymru_asn_cc, g._ipapi_batch, g._ipwho, g.LOOKUP_ON = original
         self.assertEqual(entry["asn"], 16509)
         self.assertEqual(entry["cc"], "AU")
+
+
+class ConcurrentPrefetchTests(unittest.TestCase):
+    """Offline regression tests for completed entries and bounded providers."""
+
+    def setUp(self):
+        """Install isolated provider stubs; return no value."""
+        self.resolver = g.Resolver()
+        providers = mock.patch.multiple(
+            g, LOOKUP_ON=True, IPWHO_BUDGET=0, _ASN_DB=g.AsnDb(""),
+            cymru_asn_cc=mock.Mock(return_value=(4760, "HK")),
+            _ipapi_batch=mock.Mock(side_effect=self._ipapi),
+            _ipwho=mock.Mock(return_value=None))
+        providers.start()
+        self.addCleanup(providers.stop)
+
+    def _ipapi(self, ips):
+        """Return complete deterministic metadata for the supplied IPs."""
+        return {ip: {"cc": "HK", "asn": 4760, "asname": "HKT",
+                     "city": "Central"} for ip in ips}
+
+    def _start_blocked_lookup(self, pool):
+        """Block a provider in pool; return its future and release event."""
+        entered, release = threading.Event(), threading.Event()
+
+        def lookup(ip):
+            """Wait for release for this IP and return an authoritative ASN."""
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("provider was not released")
+            return 4760, "HK"
+
+        g.cymru_asn_cc.side_effect = lookup
+        owner = pool.submit(self.resolver.prefetch, [("1.2.3.4", "HK")])
+        self.assertTrue(entered.wait(2), "provider did not start")
+        return owner, release
+
+    def test_same_ip_prefetch_waits_for_completed_entry(self):
+        """A concurrent caller must wait and reuse the first lookup result."""
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            owner, release = self._start_blocked_lookup(pool)
+            try:
+                follower = pool.submit(self.resolver.prefetch, [("1.2.3.4", "US")])
+                with self.assertRaises(concurrent.futures.TimeoutError):
+                    follower.result(timeout=0.05)
+            finally:
+                release.set()
+            owner.result(timeout=2)
+            follower.result(timeout=2)
+        self.assertEqual(g.cymru_asn_cc.call_count, 1)
+        self.assertEqual(g._ipapi_batch.call_count, 1)
+        self.assertEqual(self.resolver.entry("1.2.3.4")["org"], "HKT")
+
+    def test_entry_waits_without_exposing_a_partial_cache_record(self):
+        """Readers wait for metadata instead of observing placeholder entries."""
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            owner, release = self._start_blocked_lookup(pool)
+            try:
+                with self.resolver._lock:
+                    self.assertNotIn("1.2.3.4", self.resolver._cache)
+                reader = pool.submit(self.resolver.entry, "1.2.3.4")
+                with self.assertRaises(concurrent.futures.TimeoutError):
+                    reader.result(timeout=0.05)
+            finally:
+                release.set()
+            owner.result(timeout=2)
+            self.assertEqual(reader.result(timeout=2)["city"], "Central")
+
+    def test_cymru_and_ipapi_start_independently(self):
+        """Neither independent provider can wait for the other to finish."""
+        cymru_started, ipapi_started = threading.Event(), threading.Event()
+
+        def cymru(ip):
+            """Signal this IP lookup and return ASN after ip-api starts."""
+            cymru_started.set()
+            if not ipapi_started.wait(2):
+                raise TimeoutError("ip-api was serialized after Cymru")
+            return 4760, "HK"
+
+        def ipapi(ips):
+            """Signal the batch and return metadata after Cymru starts."""
+            ipapi_started.set()
+            if not cymru_started.wait(2):
+                raise TimeoutError("Cymru was serialized after ip-api")
+            return self._ipapi(ips)
+
+        g.cymru_asn_cc.side_effect = cymru
+        g._ipapi_batch.side_effect = ipapi
+        self.resolver.prefetch([("1.2.3.4", "US")])
+        self.assertEqual(self.resolver.entry("1.2.3.4")["org"], "HKT")
+
+    def test_ipwho_budget_selects_unique_inputs_in_order(self):
+        """Only the deterministic prefix of unique gaps may use the budget."""
+        items = [(f"198.51.100.{index}", "HK") for index in range(1, 33)]
+        g._ipapi_batch.side_effect = lambda ips: {}
+        for budget in (-1, 0, 1, 3, 100):
+            with self.subTest(budget=budget):
+                self.resolver.clear()
+                g._ipwho.reset_mock()
+                with mock.patch.object(g, "IPWHO_BUDGET", budget):
+                    self.resolver.prefetch(items + items)
+                selected = [call.args[0] for call in g._ipwho.call_args_list]
+                expected = [ip for ip, cc in items[:max(0, budget)]]
+                self.assertCountEqual(selected, expected)
+
+    def test_failed_lookup_does_not_poison_the_cache_or_block_retry(self):
+        """Unexpected batch errors degrade safely and permit a later retry."""
+        with mock.patch.object(self.resolver, "_lookup",
+                               side_effect=RuntimeError("batch failed")):
+            with self.assertLogs(g._GEO_LOG, level="WARNING"):
+                self.resolver.prefetch([("1.2.3.4", "HK")])
+        self.assertNotIn("1.2.3.4", self.resolver._cache)
+        self.resolver.prefetch([("1.2.3.4", "HK")])
+        self.assertEqual(self.resolver.entry("1.2.3.4")["org"], "HKT")
+
+    def test_different_batches_can_make_progress_concurrently(self):
+        """The resolver lock must not serialize independent IP lookups."""
+        both_started = threading.Barrier(2, timeout=2)
+
+        def cymru(ip):
+            """Return this IP result once both batches reach the provider."""
+            both_started.wait()
+            return 4760, "HK"
+
+        g.cymru_asn_cc.side_effect = cymru
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(self.resolver.prefetch, [("1.2.3.4", "HK")])
+            second = pool.submit(self.resolver.prefetch, [("2.3.4.5", "HK")])
+            first.result(timeout=4)
+            second.result(timeout=4)
+        self.assertEqual(self.resolver.entry("1.2.3.4")["org"], "HKT")
+        self.assertEqual(self.resolver.entry("2.3.4.5")["org"], "HKT")
+
+    def test_ipapi_failure_retains_other_provider_fields(self):
+        """An unavailable batch API still allows Cymru and ipwho results."""
+        g._ipapi_batch.side_effect = OSError("unavailable")
+        g._ipwho.return_value = {"cc": "HK", "city": "Central"}
+        with mock.patch.object(g, "IPWHO_BUDGET", 1):
+            self.resolver.prefetch([("1.2.3.4", "HK")])
+        entry = self.resolver.entry("1.2.3.4")
+        self.assertEqual(entry["asn"], 4760)
+        self.assertEqual(entry["city"], "Central")
+
+    def test_cached_entries_are_copies_and_empty_batches_are_free(self):
+        """Mutating one returned entry cannot affect cached or sibling IPs."""
+        self.resolver.prefetch([("1.2.3.4", "HK"), ("2.3.4.5", "HK")])
+        first = self.resolver.entry("1.2.3.4")
+        first["city"] = "mutated"
+        self.resolver.prefetch([])
+        self.resolver.prefetch([("1.2.3.4", "US")])
+        self.assertEqual(self.resolver.entry("1.2.3.4")["city"], "Central")
+        self.assertEqual(self.resolver.entry("2.3.4.5")["city"], "Central")
+        self.assertEqual(g.cymru_asn_cc.call_count, 2)
+        self.assertEqual(g._ipapi_batch.call_count, 1)
+
+
+    def test_failed_owner_releases_prefetch_and_entry_waiters(self):
+        """A failed provider wakes both kinds of waiter with final metadata."""
+        entered, release = threading.Event(), threading.Event()
+
+        def fail(ip):
+            """Fail this IP after followers have entered their wait paths."""
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("failure test was not released")
+            raise RuntimeError("lookup failed")
+
+        g.cymru_asn_cc.side_effect = fail
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            owner = pool.submit(self.resolver.prefetch, [("1.2.3.4", "HK")])
+            self.assertTrue(entered.wait(2))
+            follower = pool.submit(self.resolver.prefetch, [("1.2.3.4", "HK")])
+            reader = pool.submit(self.resolver.entry, "1.2.3.4")
+            try:
+                with self.assertRaises(concurrent.futures.TimeoutError):
+                    follower.result(timeout=0.05)
+                with self.assertRaises(concurrent.futures.TimeoutError):
+                    reader.result(timeout=0.05)
+            finally:
+                release.set()
+            owner.result(timeout=2)
+            follower.result(timeout=2)
+            self.assertEqual(reader.result(timeout=2)["org"], "HKT")
+        self.assertEqual(self.resolver.entry("1.2.3.4")["city"], "Central")
+        g.cymru_asn_cc.side_effect = None
+        self.resolver.prefetch([("1.2.3.4", "HK")])
+        self.assertEqual(self.resolver.entry("1.2.3.4")["org"], "HKT")
+
+    def test_clear_keeps_running_claims_coordinated(self):
+        """Clearing completed entries must not duplicate an active lookup."""
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            owner, release = self._start_blocked_lookup(pool)
+            try:
+                self.resolver.clear()
+                follower = pool.submit(self.resolver.prefetch, [("1.2.3.4", "HK")])
+                with self.assertRaises(concurrent.futures.TimeoutError):
+                    follower.result(timeout=0.05)
+            finally:
+                release.set()
+            owner.result(timeout=2)
+            follower.result(timeout=2)
+        self.assertEqual(g.cymru_asn_cc.call_count, 1)
+        self.assertEqual(self.resolver.entry("1.2.3.4")["org"], "HKT")
+
+    def test_complete_ipapi_entries_do_not_spend_ipwho_budget(self):
+        """Only IPs missing country or organization may enter the gap list."""
+        items = [(f"198.51.100.{index}", "HK") for index in range(1, 5)]
+        metadata = self._ipapi([ip for ip, cc in items])
+        metadata[items[2][0]]["cc"] = ""
+        metadata[items[3][0]]["asname"] = ""
+        g._ipapi_batch.side_effect = lambda ips: metadata
+        with mock.patch.object(g, "IPWHO_BUDGET", 2):
+            self.resolver.prefetch(items)
+        self.assertCountEqual([call.args[0] for call in g._ipwho.call_args_list],
+                              [ip for ip, cc in items[2:]])
+
+
+    def test_database_failure_keeps_online_metadata(self):
+        """An unreadable local database must not skip independent providers."""
+        database = mock.Mock(path="asn.csv")
+        database.load.side_effect = OSError("private detail must not be logged")
+        with mock.patch.object(g, "_ASN_DB", database):
+            with self.assertLogs(g._GEO_LOG, level="WARNING") as captured:
+                self.resolver.prefetch([("1.2.3.4", "HK")])
+        entry = self.resolver.entry("1.2.3.4")
+        self.assertEqual(entry["org"], "HKT")
+        self.assertEqual(entry["city"], "Central")
+        self.assertNotIn("private detail", " ".join(captured.output))
+
+    def test_ipwho_failure_keeps_other_fields(self):
+        """A failed gap provider preserves authoritative ASN and trace country."""
+        g._ipapi_batch.side_effect = lambda ips: {}
+        g._ipwho.side_effect = OSError("unavailable")
+        with mock.patch.object(g, "IPWHO_BUDGET", 1):
+            with self.assertLogs(g._GEO_LOG, level="WARNING"):
+                self.resolver.prefetch([("1.2.3.4", "HK")])
+        entry = self.resolver.entry("1.2.3.4")
+        self.assertEqual(entry["asn"], 4760)
+        self.assertEqual(entry["cc"], "HK")
+        self.assertEqual(entry["org"], "HKT")
 
 
 class CymruParseTests(unittest.TestCase):

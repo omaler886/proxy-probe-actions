@@ -108,6 +108,7 @@ class TraceTests(unittest.TestCase):
         def fake_run(command, **kwargs):
             self.assertEqual(command[:2], ["curl", "--disable"])
             self.assertIn("--fail", command)
+            self.assertIn("--ipv4", command)
             self.assertEqual(command[command.index("--noproxy") + 1], "")
             self.assertEqual(command[command.index("--proxy") + 1], "http://127.0.0.1:12345")
             self.assertIn("--max-time", command)
@@ -848,10 +849,11 @@ class NativeTests(unittest.TestCase):
         probe = p.NativeProbe("mihomo", timeout=15)
         process = mock.Mock()
         process.poll.return_value = None
-        budgets = []
+        budgets = {}
 
         def trace(port, directory, timeout=None):
-            budgets.append(timeout)
+            """Collect each lane's attempts; threads may interleave across lanes."""
+            budgets.setdefault(port, []).append(timeout)
             return None
 
         with mock.patch.object(probe, "validate", return_value=True), \
@@ -859,9 +861,8 @@ class NativeTests(unittest.TestCase):
              mock.patch.object(probe, "trace", side_effect=trace), \
              mock.patch.object(p.subprocess, "Popen", return_value=process):
             measured, invalid, unverifiable = probe(graph, ["dead", "live"])
-        # Two nodes share pass 1 at the short budget (15 // 3 = 5); the two
-        # failures then share pass 2 at the full budget (None -> self.timeout).
-        self.assertEqual(budgets, [5, 5, None, None])
+        # Each failed lane gets its short budget followed by the full retry.
+        self.assertEqual(list(budgets.values()), [[5, None], [5, None]])
         self.assertEqual(measured, [])
 
 
@@ -983,41 +984,6 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual((Path(temp) / p.source_file("airport")).read_text(), old)
 
 
-    def test_v6_helper_is_dispatched_from_the_fetched_configs(self):
-        """The helper's job list must come from fetch, not from the results.
-
-        That is what lets it run while the runner is still measuring instead of
-        adding its whole wall time afterwards.
-        """
-        seen = {}
-        config = {"proxies": [node("v6", server="2606:4700:4700::1111"), node("v4")]}
-
-        def transport(method, url, headers=None, body=None):
-            if url.endswith("/api/subs"):
-                return b'{"data":[{"name":"airport"}]}', {}
-            return p.canonical(config).encode(), {}
-
-        class Probe:
-            ipv6 = False
-
-            def __call__(self, graph, roots):
-                live = [p.Measurement(root, "8.8.8.8", "US") for root in roots if root == "v4"]
-                return live, 0, len(roots) - len(live)
-
-        def fake_request(jobs, env):
-            seen["jobs"] = jobs
-            return {"ok": True, "judged": 1, "promoted": 0, "error": ""}, None
-
-        with tempfile.TemporaryDirectory() as temp, mock.patch.object(p, "request_v6", side_effect=fake_request):
-            code, summary = p.run({"SUBSTORE_BASE": "https://fixture.invalid/private",
-                                   "PROBE_OUTPUT_DIR": temp,
-                                   "PROBE_V6_HELPER": "helper.invalid",
-                                   "PROBE_V6_SSH_PORT": "22"}, transport, Probe())
-        self.assertEqual(code, 0)
-        self.assertEqual([job["roots"] for job in seen["jobs"]], [["v6"]])
-        self.assertTrue(summary["v6_helper"]["ok"])
-        self.assertIn("helper_s", summary["timings"])
-        self.assertIn("helper_wait_s", summary["timings"])
 
 
 class NodeLevelPolicyTests(unittest.TestCase):
@@ -1108,40 +1074,32 @@ class NodeLevelPolicyTests(unittest.TestCase):
         for call in validate.call_args_list:
             self.assertNotIn("2606:4700:4700::1111", str(call.args[1]))
 
-    def test_v6_bound_node_is_measured_on_an_ipv6_capable_host(self):
+    def test_v6_bound_node_stays_unverifiable_even_with_ipv6_true(self):
+        """An explicit legacy override cannot enable IPv6 measurement."""
         graph = p.Graph({"proxies": [node("v6node", server="2606:4700:4700::1111")]})
         probe = p.NativeProbe("mihomo", ipv6=True)
-        process = mock.Mock()
-        process.poll.return_value = None
-        with mock.patch.object(probe, "validate", return_value=True), mock.patch.object(probe, "health", return_value=True), mock.patch.object(probe, "trace", return_value=("8.8.8.8", "US")), mock.patch.object(p.subprocess, "Popen", return_value=process):
+        with mock.patch.object(probe, "validate") as validate, \
+             mock.patch.object(probe, "trace") as trace, \
+             mock.patch.object(p.subprocess, "Popen") as start:
             measured, invalid, unverifiable = probe(graph, ["v6node"])
-        self.assertEqual(unverifiable, 0)
-        self.assertEqual(len(measured), 1)
+        self.assertFalse(probe.ipv6)
+        self.assertEqual((measured, invalid, unverifiable), ([], 0, 1))
+        validate.assert_not_called()
+        trace.assert_not_called()
+        start.assert_not_called()
 
-    def test_host_ipv6_capability_is_a_route_lookup(self):
-        class DeadRoute:
-            def __init__(self, family, kind):
-                pass
-            def connect(self, address):
-                raise OSError("network unreachable")
-            def close(self):
-                pass
-        class LiveRoute(DeadRoute):
-            def connect(self, address):
-                return None
-        with mock.patch.object(p.socket, "socket", return_value=DeadRoute(0, 0)):
-            self.assertFalse(p.host_ipv6_capable())
-        with mock.patch.object(p.socket, "socket", return_value=LiveRoute(0, 0)):
-            self.assertTrue(p.host_ipv6_capable())
+    def test_pure_ipv4_policy_never_checks_host_ipv6_routes(self):
+        """Host IPv6 availability has no role in the runtime policy."""
+        with mock.patch.object(p.socket, "socket") as socket:
+            probe = p.NativeProbe("mihomo")
+        self.assertFalse(probe.ipv6)
+        socket.assert_not_called()
 
-    def test_ipv6_override_parsing(self):
-        self.assertIsNone(p.ipv6_override(None))
-        self.assertIsNone(p.ipv6_override(""))
-        self.assertIsNone(p.ipv6_override("maybe"))
-        for text in ("1", "true", "YES", " on "):
-            self.assertIs(p.ipv6_override(text), True, text)
-        for text in ("0", "false", "No", " off "):
-            self.assertIs(p.ipv6_override(text), False, text)
+    def test_legacy_ipv6_preferences_cannot_change_the_ipv4_policy(self):
+        """Default, disabled and enabled legacy preferences all mean IPv4."""
+        for preference in (None, False, True):
+            with self.subTest(preference=preference):
+                self.assertFalse(p.NativeProbe("mihomo", ipv6=preference).ipv6)
 
     def test_measure_source_marks_front_dependent_sources(self):
         config = {"proxies": [node("root", **{"dialer-proxy": "front"})]}
@@ -1239,78 +1197,6 @@ class NodeLevelPolicyTests(unittest.TestCase):
         self.assertEqual(manifest[broken]["guard"], "old_content_invalid")
 
 
-class V6WorkerMergeTests(unittest.TestCase):
-    """A v6-capable helper settles what an IPv4-only runner cannot."""
-
-    def result(self, alive=0, unverifiable=3, measured=0):
-        r = p.SourceResult("src", 3, alive, 0, None)
-        r.unverifiable = unverifiable
-        r.measured = measured
-        # The helper can only settle roots this round actually handed over; an
-        # answer naming anything else is discarded wholesale.
-        r.v6_roots = ["n1", "n2", "n3"]
-        return r
-
-    def test_promotes_answered_nodes_and_shrinks_unverifiable(self):
-        result = self.result()
-        payload = {"host_ipv6": True,
-                   "judged": {"src": 2},
-                   "results": {"src": {"n1": {"alive": True, "ip": "2a0e:97c0::1", "cc": "HK"},
-                                       "n2": {"alive": True, "ip": "2a0e:97c0::2", "cc": "JP"}}}}
-        merged = p.merge_v6_results([result], payload)
-        self.assertEqual(merged[0].alive, 2)
-        self.assertEqual(merged[0].measured, 2)
-        self.assertEqual(merged[0].unverifiable, 1)      # one was never judged
-        self.assertEqual(merged[0].countries, {"HK": 1, "JP": 1})
-
-    def test_dialled_and_silent_becomes_death_evidence(self):
-        result = self.result()
-        payload = {"host_ipv6": True, "judged": {"src": 3}, "results": {"src": {}}}
-        merged = p.merge_v6_results([result], payload)
-        # Every node the helper dialled failed: no longer unverifiable, so the
-        # source can finally be proven dead.
-        self.assertEqual(merged[0].unverifiable, 0)
-        self.assertEqual(merged[0].alive, 0)
-
-    def test_inert_when_the_helper_has_no_ipv6(self):
-        result = self.result()
-        payload = {"host_ipv6": False, "judged": {"src": 3}, "results": {"src": {}}}
-        merged = p.merge_v6_results([result], payload)
-        self.assertEqual(merged[0].unverifiable, 3)
-
-    def test_malformed_payload_never_changes_anything(self):
-        for payload in (None, {}, {"host_ipv6": True}, {"host_ipv6": True, "judged": "x"},
-                        {"host_ipv6": True, "judged": {"src": "nope"}},
-                        {"host_ipv6": True, "judged": {"src": 1}, "results": {"src": {"n": {"alive": True, "ip": "not-ip", "cc": "HK"}}}},
-                        {"host_ipv6": True, "judged": {"src": 1}, "results": {"src": {"n": {"alive": True, "ip": "8.8.8.8", "cc": "ZZ"}}}},
-                        {"host_ipv6": True, "judged": {"src": 1}, "results": {"src": {"n": {"alive": True, "ip": "127.0.0.1", "cc": "HK"}}}}):
-            with self.subTest(payload=payload):
-                result = self.result()
-                merged = p.merge_v6_results([result], payload)
-                self.assertEqual(merged[0].alive, 0)
-                self.assertEqual(merged[0].unverifiable, 3)
-
-
-    def test_helper_answer_naming_a_node_it_was_not_given_is_ignored(self):
-        """A poisoned or version-mismatched helper must not invent a node."""
-        result = self.result()
-        payload = {"host_ipv6": True, "judged": {"src": 3},
-                   "results": {"src": {"EVIL": {"alive": True, "ip": "2a0e:97c0::1", "cc": "HK"}}}}
-        merged = p.merge_v6_results([result], payload)
-        self.assertEqual(merged[0].alive, 0)
-        self.assertEqual(merged[0].unverifiable, 3)
-
-    def test_promoted_counts_only_measurements_the_helper_added(self):
-        result = self.result(alive=1, unverifiable=2)
-        result.v6_roots = ["n2", "n3"]
-        result.measurements = [p.Measurement("n1", "8.8.8.8", "US")]
-        result.content = None
-        payload = {"host_ipv6": True, "judged": {"src": 2},
-                   "results": {"src": {"n2": {"alive": True, "ip": "2a0e:97c0::2", "cc": "JP"}}}}
-        report = p.apply_v6([result], payload, {"src": {"proxies": []}},
-                            {"ok": False, "judged": 0, "promoted": 0, "error": ""})
-        self.assertEqual(report["promoted"], 1)
-        self.assertLessEqual(report["promoted"], report["judged"])
 
 
 class SourceSecretsTests(unittest.TestCase):
@@ -1699,6 +1585,39 @@ class MeasureAllTests(unittest.TestCase):
         self.assertEqual(probe.merged, 2)
         self.assertEqual([item.name for item in results], ["alpha", "beta"])
         self.assertTrue(all(item.alive == 1 for item in results))
+
+
+class PureIpv4WorkflowTests(unittest.TestCase):
+    """Workflow policy must match the runtime and keep mappings private."""
+
+    def setUp(self):
+        """Load workflow steps from the repository; return no value."""
+        root = Path(__file__).resolve().parents[1]
+        self.text = (root / ".github/workflows/probe-all.yml").read_text()
+        self.steps = yaml.safe_load(self.text)["jobs"]["probe"]["steps"]
+        self.root = root
+
+    def test_helper_and_legacy_ipv6_environment_are_removed(self):
+        """The workflow carries only the optional explicit IPv4 map secret."""
+        measure = next(step for step in self.steps
+                       if step.get("name") == "Measure all original sources and publish Gist")
+        self.assertEqual(measure["env"]["PROBE_IPV4_MAP_JSON"],
+                         "${{ secrets.PROBE_IPV4_MAP_JSON }}")
+        self.assertNotIn("PROBE_IPV6", self.text)
+        self.assertNotIn("PROBE_V6_", self.text)
+        self.assertNotIn("V6_HELPER_", self.text)
+        self.assertFalse((self.root / "scripts/v6_worker.py").exists())
+
+    def test_policy_report_uses_no_host_capability_probe(self):
+        """A fixed policy report must not query the runner's IPv6 routes."""
+        report = next(step for step in self.steps
+                      if step.get("name") == "Report pure IPv4 policy")
+        outcome = subprocess.run(["bash", "-c", report["run"]],
+                                 capture_output=True, text=True, timeout=5)
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        self.assertIn("ip_policy=ipv4_only", outcome.stdout)
+        self.assertIn("unmapped_ipv6=unverifiable", outcome.stdout)
+        self.assertNotIn("ip -6", report["run"])
 
 
 if __name__ == "__main__":

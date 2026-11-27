@@ -16,6 +16,7 @@ upload this directory as an Actions artifact. Serialize workflow runs externally
 Dependency groups are frozen to deterministic select groups (same complete member
 closure), preventing background health checks, fallback-to-DIRECT and latency churn.
 No previous measurement is ever used as evidence that a node is alive.
+Execution is IPv4-only; explicit entry maps replace IPv6 literals before dialing.
 """
 from __future__ import annotations
 
@@ -45,6 +46,7 @@ import yaml
 # in isolation (offline) and replaced without touching the probe contract.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import geo_naming  # noqa: E402
+from ipv4_mapping import IPv4Mapper  # noqa: E402
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -61,7 +63,7 @@ class ProbeError(Exception):
     """Deliberately contains only a non-sensitive category."""
 
 
-ERROR_CODES = set("trace_invalid github_redirect response_large upstream_redirect transport_failure redirect_limit base_invalid sources_invalid source_secrets_invalid subscription_invalid definition_invalid definition_duplicate definition_collision dependency_invalid dependency_cycle_or_direct dependency_missing kernel_validation_failure kernel_config_failure kernel_start_failure kernel_end_failure kernel_execution_failure old_content_invalid namespace_collision manifest_invalid gist_id_invalid gist_token_invalid gist_not_private gist_raw_invalid environment_missing kernel_missing curl_missing sources_empty sources_filter_invalid sources_filter_missing no_successful_roots gist_conflict http_failure request_invalid non_proxy_outbound dependency_group_unsupported".split())
+ERROR_CODES = set("trace_invalid github_redirect response_large upstream_redirect transport_failure redirect_limit base_invalid sources_invalid source_secrets_invalid subscription_invalid definition_invalid definition_duplicate definition_collision dependency_invalid dependency_cycle_or_direct dependency_missing kernel_validation_failure kernel_config_failure kernel_start_failure kernel_end_failure kernel_execution_failure old_content_invalid namespace_collision manifest_invalid gist_id_invalid gist_token_invalid gist_not_private gist_raw_invalid environment_missing ipv4_map_invalid runner_baseline_failure kernel_missing curl_missing sources_empty sources_filter_invalid sources_filter_missing no_successful_roots gist_conflict http_failure request_invalid non_proxy_outbound dependency_group_unsupported".split())
 
 
 def error_code(exc):
@@ -97,54 +99,17 @@ def selected_source(name: str) -> bool:
 
 
 def is_v6_literal(server) -> bool:
-    """True when the address is an IPv6 literal (not a hostname)."""
+    """Return whether a server is IPv6, including bracketed endpoint syntax."""
+    address = str(server).strip()
+    if address.startswith("["):
+        bracketed = re.fullmatch(r"\[([^\[\]]+)\](?::[0-9]+)?", address)
+        if bracketed is None:
+            return False
+        address = bracketed[1]
     try:
-        return ipaddress.ip_address(str(server)).version == 6
+        return ipaddress.ip_address(address).version == 6
     except ValueError:
         return False
-
-
-def host_ipv6_capable(override=None) -> bool:
-    """True when this host has a usable global IPv6 route.
-
-    A node whose server address is an IPv6 literal can only be dialled from a
-    host that can reach IPv6. GitHub-hosted runners are IPv4-only, so such a
-    node is unreachable FROM HERE. That is a property of the runner, not of
-    the node: the node may well be alive on the user's own IPv6 network.
-    Scoring it "dead" would silently delete a working node, so the probe
-    reports it as unverifiable instead. The check is a route lookup (a UDP
-    connect), not a probe: no packet leaves the host.
-
-    ``override`` (env ``PROBE_IPV6=0/1``) forces the verdict, which is what the
-    A/B harness uses to exercise both branches on one machine.
-    """
-    if override is not None:
-        return bool(override)
-    if not socket.has_ipv6:
-        return False
-    try:
-        sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-    except OSError:
-        return False
-    try:
-        sock.connect(("2606:4700:4700::1111", 53))
-        return True
-    except OSError:
-        return False
-    finally:
-        sock.close()
-
-
-def ipv6_override(value):
-    """``PROBE_IPV6`` -> True/False/None (unset = detect the host)."""
-    if value is None:
-        return None
-    text = str(value).strip().lower()
-    if text in {"1", "true", "yes", "on"}:
-        return True
-    if text in {"0", "false", "no", "off"}:
-        return False
-    return None
 
 
 def env_flag(value, default=True):
@@ -163,81 +128,6 @@ def env_int(value, default, low=0, high=10 ** 9):
         return max(low, min(high, int(value)))
     except (TypeError, ValueError):
         return default
-
-
-def merge_v6_results(results, payload):
-    """Apply a v6 worker's verdicts to this round's source results.
-
-    A v6-bound node is unmeasurable from an IPv4-only host, so it is neither
-    alive nor dead here. A host WITH IPv6 can settle it. Only nodes the worker
-    actually dialled are settled:
-
-      * dialled and answered -> promotes the node to alive (its own exit IP);
-      * dialled and silent   -> PROVEN DEAD, so it stops being unverifiable and
-                               may count toward the source's death evidence;
-      * not dialled          -> stays unverifiable, unchanged.
-
-    ``payload`` is the worker's JSON (see ``scripts/v6_worker.py``). Anything
-    malformed is ignored: a broken helper must never change a publication.
-    """
-    if not isinstance(payload, dict) or not payload.get("host_ipv6"):
-        return results
-    judged = payload.get("judged") or {}
-    answers = payload.get("results") or {}
-    if not isinstance(judged, dict) or not isinstance(answers, dict):
-        return results
-    for result in results:
-        try:
-            count = int(judged.get(result.name) or 0)
-        except (TypeError, ValueError):
-            continue
-        if count <= 0:
-            continue
-        answered = answers.get(result.name) or {}
-        if not isinstance(answered, dict):
-            continue
-        # Only roots this round actually handed to the helper can be settled.
-        # An answer about any other name is either a version mismatch or a
-        # poisoned helper; promoting it would invent measurements, and the
-        # rebuild would then raise KeyError on a node that is not in the graph.
-        # One unknown name invalidates the whole source answer: the helper is
-        # not describing this round's job, so none of its verdicts are usable.
-        roots = set(result.v6_roots)
-        if any(name not in roots for name in answered):
-            continue
-        promoted = []
-        for name, verdict in answered.items():
-            if not isinstance(verdict, dict) or not verdict.get("alive"):
-                continue
-            ip, cc = verdict.get("ip"), verdict.get("cc")
-            if not isinstance(ip, str) or not isinstance(cc, str):
-                continue
-            try:
-                addr = ipaddress.ip_address(ip)
-            except ValueError:
-                continue
-            if not addr.is_global or cc not in COUNTRIES:
-                continue
-            delay = verdict.get("delay_ms")
-            if not isinstance(delay, int) or isinstance(delay, bool) or delay < 0:
-                delay = 0
-            promoted.append(Measurement(str(name), ip, cc, delay_ms=min(delay, 300000)))
-        # A node is proven dead only when the helper dialled it and said nothing
-        # about it. An answer we cannot parse proves nothing either way, so it
-        # must leave the node unverifiable instead of silently killing it.
-        silent = max(0, min(count, len(roots)) - len(answered))
-        settled = len(promoted) + silent
-        if not settled:
-            continue
-        result.measurements.extend(promoted)
-        result.alive = len(result.measurements)
-        result.unverifiable = max(0, result.unverifiable - settled)
-        result.measured += settled
-        result.unique_egress = len({egress_key(item.ip) for item in result.measurements})
-        result.countries = {}
-        for item in result.measurements:
-            result.countries[item.cc] = result.countries.get(item.cc, 0) + 1
-    return results
 
 
 def canonical(value) -> str:
@@ -391,7 +281,7 @@ def load_source_secrets(env):
 
 
 class SubStore:
-    def __init__(self, base, transport, source_secrets=None):
+    def __init__(self, base, transport, source_secrets=None, ipv4_mapper=None):
         parsed = urllib.parse.urlsplit(base)
         if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.query or parsed.fragment:
             raise ProbeError("base_invalid")
@@ -399,6 +289,8 @@ class SubStore:
         # Per-source credentials are keyed by exact source name; a name without
         # an entry simply uses the plain Sub-Store URL like today.
         self.source_secrets = source_secrets or {}
+        self.ipv4_mapper = ipv4_mapper or IPv4Mapper()
+        self.mapping_stats = {}
 
     def sources(self):
         raw, _ = self.transport("GET", self.base + "/api/subs")
@@ -408,6 +300,7 @@ class SubStore:
             data = list(data.values())
         if not isinstance(data, list):
             raise ProbeError("sources_invalid")
+        self.ipv4_mapper.add_operators(data)
         names = {item["name"] for item in data if isinstance(item, dict) and isinstance(item.get("name"), str) and selected_source(item["name"])}
         return sorted(names)
 
@@ -427,6 +320,8 @@ class SubStore:
         value = yaml.safe_load(raw)
         if not isinstance(value, dict) or not isinstance(value.get("proxies"), list):
             raise ProbeError("subscription_invalid")
+        value, mapped, unmapped = self.ipv4_mapper.apply(value, name)
+        self.mapping_stats[name] = (mapped, unmapped)
         return dedupe_names(value)
 
 
@@ -481,6 +376,8 @@ class Graph:
         if set(self.nodes) & set(self.groups):
             raise ProbeError("definition_collision")
         self.cache = {}
+        self._closure_cache = {}
+        self._server_cache = {}
 
     def dependency(self, node):
         refs = [node[key] for key in ("dialer-proxy", "dialer_proxy", "detour") if key in node]
@@ -527,25 +424,34 @@ class Graph:
         return fp
 
     def closure(self, roots):
-        nodes, groups = set(), set()
-
+        """Resolve roots; cache immutable dependency sets and return fresh sets."""
         def visit(name):
-            self.identity(name)  # validates cycles, builtins and missing references
+            """Resolve one validated name; return immutable node/group sets."""
+            self.identity(name)
+            cached = self._closure_cache.get(name)
+            if cached is not None:
+                return cached
+            nodes, groups = set(), set()
             if name in self.nodes:
-                if name in nodes:
-                    return
                 nodes.add(name)
-                ref = self.dependency(self.nodes[name])
-                if ref:
-                    visit(ref)
+                dependency = self.dependency(self.nodes[name])
+                references = [dependency] if dependency else []
             else:
-                if name in groups:
-                    return
                 groups.add(name)
-                for ref in self.groups[name]["proxies"]:
-                    visit(ref)
+                references = self.groups[name]["proxies"]
+            for reference in references:
+                child_nodes, child_groups = visit(reference)
+                nodes.update(child_nodes)
+                groups.update(child_groups)
+            cached = frozenset(nodes), frozenset(groups)
+            self._closure_cache[name] = cached
+            return cached
+
+        nodes, groups = set(), set()
         for root in roots:
-            visit(root)
+            root_nodes, root_groups = visit(root)
+            nodes.update(root_nodes)
+            groups.update(root_groups)
         return nodes, groups
 
     def dial_servers(self, root):
@@ -557,6 +463,8 @@ class Graph:
         not raise: the node is already invalid and the kernel validation
         reports it, so classification must stay side-effect free.
         """
+        if root in self._server_cache:
+            return list(self._server_cache[root])
         servers, stack, seen = [], [root], set()
         while stack:
             name = stack.pop()
@@ -577,6 +485,7 @@ class Graph:
                         stack.append(ref)
             except ProbeError:
                 continue
+        self._server_cache[root] = tuple(servers)
         return servers
 
     def v6_bound(self, root) -> bool:
@@ -641,12 +550,13 @@ def kernel_config_document(document, lanes, ports, controller, secret):
     this separate lets a merged round concatenate several sources' exports into
     ONE kernel while each lane still remembers which source root it belongs to.
     """
-    cfg = {"proxies": list(document.get("proxies") or [])}
+    cfg = {"proxies": [dict(item, **{"ip-version": "ipv4"})
+                       for item in document.get("proxies") or []]}
     if document.get("proxy-groups"):
         cfg["proxy-groups"] = list(document["proxy-groups"])
     cfg.update({
         "allow-lan": False, "bind-address": "127.0.0.1", "mode": "rule",
-        "ipv6": True, "log-level": "silent", "external-controller": "127.0.0.1:" + str(controller),
+        "ipv6": False, "log-level": "silent", "external-controller": "127.0.0.1:" + str(controller),
         "secret": secret, "external-ui": "", "geodata-mode": False, "geo-auto-update": False,
         "find-process-mode": "off", "profile": {"store-selected": False, "store-fake-ip": False},
         "dns": {"enable": False}, "tun": {"enable": False},
@@ -687,11 +597,10 @@ class Measurement:
     name: str
     ip: str
     cc: str
-    #: Negotiated protocol from curl ("2", "1.1", ...); empty when unknown
-    #: (for example a v6 node settled by the helper, which does not report it).
+    #: Negotiated protocol from curl ("2", "1.1", ...); empty when unknown.
     http_version: str = ""
     #: Round-trip milliseconds from the kernel's own delay probe. 0 means "no
-    #: evidence" (prefilter disabled, or the node was settled by the v6 helper),
+    #: evidence" (prefilter disabled),
     #: never "0 ms".
     delay_ms: int = 0
 
@@ -724,8 +633,6 @@ class SourceResult:
     #: Every alive measurement, kept so a v6 worker's verdicts can be merged in
     #: and the source body rebuilt from the union.
     measurements: list = field(default_factory=list)
-    #: Roots this round skipped because they need an IPv6 route the host lacks.
-    v6_roots: list = field(default_factory=list)
     #: Egress latency of alive nodes, from the kernel delay probe. Audit only:
     #: latency is never part of a connection fingerprint/name.
     delay_median_ms: int = 0
@@ -761,7 +668,6 @@ class SourceJob:
     roots: list
     front_only: set
     uses_front: bool
-    v6_roots: list = field(default_factory=list)
 
 
 class NativeProbe:
@@ -798,12 +704,11 @@ class NativeProbe:
         self.delay_retry_ms = max(0, min(30000, int(delay_retry_ms or 0)))
         #: Sources per shared kernel; 0 = one kernel for the whole round.
         self.kernel_batch = max(0, int(kernel_batch or 0))
-        #: Collapse identical connection definitions within one source.
+        #: Reuse identical full connections only inside this kernel/round.
         self.dedupe = bool(dedupe)
-        # IPv6 capability is a HOST property. When the host cannot reach IPv6,
-        # a node with an IPv6 literal server is unverifiable from here, never
-        # dead: it may be alive on the user's own IPv6 network.
-        self.ipv6 = host_ipv6_capable() if ipv6 is None else bool(ipv6)
+        # Mapping happens before Graph construction. Unmapped IPv6 entries
+        # remain unverifiable, even if the host happens to have an IPv6 route.
+        self.ipv6 = False
 
     def validate(self, directory, cfg):
         path = Path(directory) / "config.yaml"
@@ -829,7 +734,7 @@ class NativeProbe:
             # stdout. Streaming the body to stdout (the old shape) left no room
             # for the negotiated protocol or the certificate verdict.
             run = subprocess.run([
-                "curl", "--disable", "--silent", "--show-error", "--fail", "--noproxy", "",
+                "curl", "--disable", "--ipv4", "--silent", "--show-error", "--fail", "--noproxy", "",
                 "--proxy", "http://127.0.0.1:" + str(port), "--max-time", str(budget),
                 # curl's connect timeout only covers the loopback socket to
                 # the kernel (milliseconds). The node's own dial is bounded
@@ -888,7 +793,8 @@ class NativeProbe:
                 elapsed = 0
         return verified, parts[0], elapsed
 
-    def health(self, process, controller, secret, once=False):
+    def health(self, process, controller, secret, once=False, ports=(), deadline=None):
+        """Return controller health; startup also requires all supplied lane ports."""
         if process.poll() is not None:
             return False
         url = "http://127.0.0.1:" + str(controller) + "/version"
@@ -897,8 +803,21 @@ class NativeProbe:
             # Startup readiness: one short attempt, no retry and no backoff.
             try:
                 request = urllib.request.Request(url, headers=headers)
-                with self.opener.open(request, timeout=0.4) as response:
-                    return isinstance(json.loads(response.read()), dict) and process.poll() is None
+                remaining = 0.4 if deadline is None else deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                with self.opener.open(request, timeout=min(0.4, remaining)) as response:
+                    if not isinstance(json.loads(response.read()), dict) or process.poll() is not None:
+                        return False
+                # A healthy controller can precede listeners; one shared deadline
+                # bounds the entire scan instead of granting each port a new one.
+                for port in ports:
+                    remaining = 0.1 if deadline is None else deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    with socket.create_connection(("127.0.0.1", port), timeout=min(0.1, remaining)):
+                        pass
+                return process.poll() is None and (deadline is None or time.monotonic() < deadline)
             except Exception:
                 return False
         try:
@@ -1027,10 +946,13 @@ class NativeProbe:
         try:
             process = subprocess.Popen([self.binary, "-d", str(directory), "-f", str(directory / "config.yaml")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             deadline = time.monotonic() + 15
-            while not self.health(process, controller, secret, once=True):
-                if process.poll() is not None or time.monotonic() > deadline:
+            ports = [port for _, port in lanes]
+            while not self.health(process, controller, secret, once=True, ports=ports, deadline=deadline):
+                if process.poll() is not None or time.monotonic() >= deadline:
                     raise ProbeError("kernel_start_failure")
-                time.sleep(0.05)
+                time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+            if time.monotonic() >= deadline:
+                raise ProbeError("kernel_start_failure")
             # Delay pre-screen BEFORE curl: the kernel answers in its own
             # socket, with no fork, no temp file, and one request per node.
             delays, skipped = self._prefilter(lanes, controller, secret)
@@ -1042,13 +964,16 @@ class NativeProbe:
             fast = max(3, min(6, self.timeout // 3))
             evidence = [None] * len(lanes)
             active = [index for index in range(len(lanes)) if index not in skipped]
+            def measure_lane(index):
+                """Trace one lane with an immediate bounded retry; return evidence."""
+                item = self.trace(lanes[index][1], directory, fast)
+                return self.trace(lanes[index][1], directory) if item is None else item
+
+            # Retrying inside each worker overlaps the slow tails; the full
+            # timeout and DIRECT-leak policy are unchanged.
             with concurrent.futures.ThreadPoolExecutor(max_workers=self.workers) as pool:
-                for index, item in zip(active, pool.map(lambda index: self.trace(lanes[index][1], directory, fast), active)):
+                for index, item in zip(active, pool.map(measure_lane, active)):
                     evidence[index] = item
-                retry = [index for index in active if evidence[index] is None]
-                if retry:
-                    for index, item in zip(retry, pool.map(lambda index: self.trace(lanes[index][1], directory), retry)):
-                        evidence[index] = item
             healthy = self.health(process, controller, secret)
             if not healthy and not degrade_end:
                 raise ProbeError("kernel_end_failure")
@@ -1125,6 +1050,27 @@ class NativeProbe:
         self._assess_entries(directory, entries[:mid], secret, accepted, invalid)
         self._assess_entries(directory, entries[mid:], secret, accepted, invalid)
 
+    def _shared_entries(self, entries):
+        """Deduplicate this kernel's entries; return representatives and aliases."""
+        unique, aliases, seen = [], {}, {}
+        for job_index, job, root in entries:
+            original = job_index, root
+            key = original
+            if self.dedupe:
+                try:
+                    key = job.graph.identity(root)
+                except ProbeError:
+                    pass  # Unresolvable definitions retain separate validation.
+            representative = seen.get(key)
+            if representative is None:
+                representative = original
+                seen[key] = representative
+                unique.append((job_index, job, root))
+            else:
+                self.dedup_saved += 1
+            aliases[original] = representative
+        return unique, aliases
+
     def _measure_group(self, jobs):
         """Measure several sources in one kernel; return per-job outcomes.
 
@@ -1146,6 +1092,9 @@ class NativeProbe:
             plans.append(runnable)
         entries = [(job_index, job, group[0])
                    for job_index, job in enumerate(jobs) for group in plans[job_index]]
+        entries, aliases = self._shared_entries(entries)
+        if not entries:
+            return [([], 0, count, 0) for count in unverifiable]
         accepted, invalid = [], []
         with tempfile.TemporaryDirectory(prefix="actions-probe-") as temp:
             directory = private_dir(temp)
@@ -1169,17 +1118,18 @@ class NativeProbe:
         results = []
         for job_index, job in enumerate(jobs):
             invalid_count = sum(len(group) for group in plans[job_index]
-                                if (job_index, group[0]) in invalid_keys)
+                                if aliases[(job_index, group[0])] in invalid_keys)
             prefiltered = sum(len(group) for group in plans[job_index]
-                              if (job_index, group[0]) in rejected)
+                              if aliases[(job_index, group[0])] in rejected)
             measured = []
             for group in plans[job_index]:
-                value = outcome.get((job_index, group[0]))
+                representative = aliases[(job_index, group[0])]
+                value = outcome.get(representative)
                 if value is None:
                     continue
                 item, delay = value
                 if item is None or item is DIRECT_LEAK:
-                    if degraded and (job_index, group[0]) in outcome:
+                    if degraded and representative in outcome:
                         unverifiable[job_index] += len(group)
                     continue
                 ip, cc, version, elapsed_ms = item
@@ -1238,6 +1188,8 @@ class NativeProbe:
                 continue
             measurable.append(group)
         reps = [group[0] for group in measurable]
+        if not reps:
+            return [], 0, unverifiable
         accepted, invalid = [], []
         with tempfile.TemporaryDirectory(prefix="actions-probe-") as temp:
             directory = private_dir(temp)
@@ -1489,19 +1441,24 @@ def source_output(source, graph, measurements):
     return canonical(graph.export(roots, names)), len(selected)
 
 
-def runner_exit_ip(transport):
-    """The runner's own egress address, or None when it cannot be determined.
-
-    One direct request, no proxy. This is the baseline that lets the probe tell
-    "the node carried the traffic" from "the request leaked out of the runner"
-    (a config bug or a silent DIRECT fallback). A failure is not fatal: the
-    check is skipped rather than guessed.
-    """
+def runner_exit_ip(transport=None):
+    """Return verified direct IPv4 via curl, or an injected test transport; else None."""
     try:
-        raw, _ = transport("GET", TRACE_URL)
-        ip, cc = parse_trace(raw.decode("utf-8", "replace"))
-        return ip
-    except Exception:
+        if transport is None:
+            result = subprocess.run([
+                "curl", "--disable", "--ipv4", "--silent", "--show-error", "--fail",
+                "--noproxy", "*", "--proxy", "", "--max-time", "10",
+                "--connect-timeout", "4", "--proto", "=https", "--max-filesize", "65536",
+                TRACE_URL,
+            ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=13)
+            if result.returncode:
+                return None
+            raw = result.stdout
+        else:
+            raw, _ = transport("GET", TRACE_URL)
+        ip, _ = parse_trace(raw.decode("utf-8", "replace"))
+        return ip if ipaddress.ip_address(ip).version == 4 else None
+    except (OSError, ValueError, ProbeError, subprocess.TimeoutExpired):
         return None
 
 
@@ -1535,9 +1492,6 @@ def prepare_source(name, config, front, probe):
         front_only = {item.get("name") for item in front.get("proxies", []) if isinstance(item, dict)} - own
     job = SourceJob(name, config, graph, roots, front_only,
                     graph.front_backed(roots, front_only))
-    # Roots this host could not dial for lack of IPv6, handed to the helper.
-    if getattr(probe, "ipv6", True) is False:
-        job.v6_roots = [root for root in roots if graph.v6_bound(root)]
     return job
 
 
@@ -1547,7 +1501,6 @@ def finish_source(job, measurements, invalid, unverifiable, prefiltered=0):
     result.uses_front = job.uses_front
     result.alive = len(measurements)
     result.measurements = list(measurements)
-    result.v6_roots = list(job.v6_roots)
     result.invalid = invalid
     result.unverifiable = unverifiable
     result.prefiltered = prefiltered
@@ -1614,6 +1567,15 @@ def measure_all(sources, configs, front, probe):
             outcomes = None
     results = {}
     if outcomes is not None and len(outcomes) == len(jobs):
+        exits = []
+        for outcome in outcomes:
+            try:
+                exits.extend((item.ip, item.cc) for item in outcome[0]
+                             if isinstance(item.ip, str) and isinstance(item.cc, str))
+            except (AttributeError, TypeError, IndexError):
+                # The existing per-source handler below rejects bad outcomes.
+                continue
+        geo_naming.prefetch(exits)
         for job, outcome in zip(jobs, outcomes):
             if outcome is None:
                 try:
@@ -2246,139 +2208,10 @@ def result_reports(results, files=None):
     return reports
 
 
-def _ssh_target(env):
-    """``user@host`` for the helper, defaulting the user to root.
-
-    A runner's own account is not root, so the helper's user must be explicit
-    or the key is offered to the wrong account and the auth fails.
-    """
-    host = str(env["PROBE_V6_HELPER"]).strip()
-    if "@" in host:
-        return host
-    user = str(env.get("PROBE_V6_SSH_USER", "root")).strip() or "root"
-    return user + "@" + host
-
-
-def v6_bound_roots(config, front=None):
-    """Roots whose dial chain needs an IPv6 literal. Pure graph work, no dial.
-
-    Computed from the fetched config *before* measuring so the helper can start
-    at the same time as the runner instead of waiting for it.
-    """
-    try:
-        graph = Graph(dedupe_names(config), front)
-    except ProbeError:
-        return []
-    roots = []
-    for item in config.get("proxies") or []:
-        name = item.get("name") if isinstance(item, dict) else None
-        if isinstance(name, str) and name in graph.nodes and graph.v6_bound(name):
-            roots.append(name)
-    return roots
-
-
-def request_v6(jobs, env):
-    """Ship one job list to the IPv6 helper and return ``(report, answer)``.
-
-    Runs concurrently with the runner's own measurement: nothing here depends
-    on this round's results, only on the fetched configs. ``answer`` is None
-    whenever any part of the exchange failed, so a broken helper can never
-    change a publication on a guess.
-    """
-    report = {"ok": False, "judged": 0, "promoted": 0, "error": ""}
-    if not jobs:
-        report["ok"] = True
-        return report, None
-    payload = {"mihomo": env.get("PROBE_V6_MIHOMO", "/opt/probe-v6/bin/mihomo"),
-               "timeout": int(env.get("PROBE_TIMEOUT", 15)),
-               "workers": int(env.get("PROBE_V6_WORKERS", 4)),
-               "jobs": jobs}
-    command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
-    # Pin the algorithms. A hardened helper may offer a post-quantum KEX that
-    # some clients refuse outright, which shows up as a handshake failure
-    # rather than an auth problem.
-    command += ["-o", "KexAlgorithms=ecdh-sha2-nistp256,curve25519-sha256",
-                "-o", "HostKeyAlgorithms=ssh-ed25519,rsa-sha2-512,rsa-sha2-256",
-                "-o", "PubkeyAcceptedAlgorithms=ssh-ed25519"]
-    key = env.get("PROBE_V6_SSH_KEY", "").strip()
-    if key:
-        # The helper is a pinned host: the key file is a secret and the host
-        # key is checked against a known_hosts the runner materialises.
-        command += ["-i", key, "-o", "IdentitiesOnly=yes"]
-    known = env.get("PROBE_V6_SSH_KNOWN_HOSTS", "").strip()
-    if known:
-        command += ["-o", "UserKnownHostsFile=" + known, "-o", "StrictHostKeyChecking=yes"]
-    else:
-        command += ["-o", "StrictHostKeyChecking=accept-new"]
-    command += ["-p", str(env["PROBE_V6_SSH_PORT"]),
-               _ssh_target(env),
-               "python3 /opt/probe-v6/scripts/v6_worker.py"]
-    try:
-        run = subprocess.run(command, input=json_text(payload).encode(),
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             timeout=int(env.get("PROBE_V6_TIMEOUT", 900)))
-    except (OSError, subprocess.SubprocessError):
-        report["error"] = "helper_unreachable"
-        return report, None
-    if run.returncode != 0:
-        report["error"] = "helper_failed"
-        # The ssh client explains itself on stderr (refused, host key, kex).
-        # Keep the first line only: it names a host or an option, never a key.
-        first = run.stderr.decode("utf-8", "replace").strip().splitlines()
-        if first:
-            report["detail"] = first[0][:120]
-        report["rc"] = run.returncode
-        return report, None
-    try:
-        answer = json.loads(run.stdout.decode("utf-8", "replace"))
-    except ValueError:
-        report["error"] = "helper_answer_invalid"
-        return report, None
-    return report, answer
-
-
-def apply_v6(results, answer, configs, report):
-    """Merge the helper's verdicts into this round and rebuild affected files.
-
-    ``promoted`` is the number of measurements the helper actually added -- not
-    the alive count of every source that happened to own a v6 root, which made
-    the summary claim more promotions than the number of nodes it judged.
-    """
-    if not isinstance(answer, dict) or not answer.get("host_ipv6"):
-        report["error"] = report.get("error") or "helper_without_ipv6"
-        return report
-    before = sum(len(item.measurements) for item in results)
-    merge_v6_results(results, answer)
-    promoted = sum(len(item.measurements) for item in results) - before
-    for result in results:
-        if result.failed or not result.content:
-            continue
-        # Only a source that actually handed roots to the helper can have new
-        # measurements; re-exporting every other source would repeat its
-        # geolocation prefetch for nothing.
-        if result.v6_roots and result.measurements:
-            try:
-                graph = Graph(dedupe_names(configs[result.name]))
-                result.content, result.published = source_output(
-                    result.name, graph, result.measurements)
-            except Exception:
-                # A helper answer we cannot apply must not abort the round: the
-                # previous content stands and the report explains why.
-                report["error"] = "rebuild_failed"
-    report["ok"] = True
-    report["judged"] = sum(int(v or 0) for v in (answer.get("judged") or {}).values())
-    report["promoted"] = max(0, promoted)
-    for message in answer.get("errors") or []:
-        if isinstance(message, str):
-            report.setdefault("helper_errors", []).append(message[:60])
-    return report
-
-
 def run(env=None, transport=None, probe=None):
     env = dict(os.environ if env is None else env)
     results, sources, output = [], [], None
     requested = bool(env.get("PROBE_SOURCES_JSON", "").strip())
-    override = ipv6_override(env.get("PROBE_IPV6"))
     summary = {"sources": 0, "input": 0, "alive": 0, "failure": 0,
                "phase": "init", "error_code": "", "publication": "not_started",
                "timings": {}}
@@ -2388,7 +2221,12 @@ def run(env=None, transport=None, probe=None):
         if not base or not env.get("PROBE_OUTPUT_DIR", "").strip():
             raise ProbeError("environment_missing")
         transport = transport or Transport()
-        store = SubStore(base, transport, source_secrets=load_source_secrets(env))
+        try:
+            mapper = IPv4Mapper(env.get("PROBE_IPV4_MAP_JSON", ""))
+        except ValueError:
+            raise ProbeError("ipv4_map_invalid") from None
+        store = SubStore(base, transport, source_secrets=load_source_secrets(env),
+                         ipv4_mapper=mapper)
         output = private_dir(env["PROBE_OUTPUT_DIR"])
         if probe is None:
             binary = env.get("MIHOMO_BIN", "").strip()
@@ -2398,7 +2236,7 @@ def run(env=None, transport=None, probe=None):
                 raise ProbeError("curl_missing")
             probe = NativeProbe(
                 binary, env.get("PROBE_CONCURRENCY", 8), env.get("PROBE_TIMEOUT", 15),
-                ipv6=override,
+                ipv6=False,
                 # A dead node costs one 3s controller call instead of a short
                 # trace plus a full retry; survivors still get a curl trace for
                 # exit IP / TLS evidence, so the prefilter never replaces it.
@@ -2412,6 +2250,7 @@ def run(env=None, transport=None, probe=None):
             )
         summary["phase"] = "sources"
         sources = store.sources()
+        summary["mapping_conflicts"] = mapper.conflicts
         if requested:
             try:
                 chosen = json.loads(env["PROBE_SOURCES_JSON"])
@@ -2456,28 +2295,19 @@ def run(env=None, transport=None, probe=None):
             except Exception:
                 pass  # Individual missing dependencies fail closed in Graph.
         summary["timings"]["fetch_s"] = round(time.monotonic() - mark, 1)
+        summary["entry_mapping"] = {
+            "mapped": sum(value[0] for value in store.mapping_stats.values()),
+            "unmapped": sum(value[1] for value in store.mapping_stats.values()),
+        }
         # Baseline the runner's own egress before any node is dialled: a trace
         # that comes back with this address never entered the proxy.
         if hasattr(probe, "baseline_ip"):
-            probe.baseline_ip = runner_exit_ip(transport)
-        # IPv6-bound nodes cannot be dialled from an IPv4-only host. The helper
-        # settles exactly those, and its job list depends only on the fetched
-        # configs -- never on this round's results -- so it runs CONCURRENTLY
-        # with the runner instead of adding its whole wall time afterwards.
-        helper_pool = helper_future = None
-        helper_started = 0.0
-        # Only a host that cannot reach IPv6 needs the helper, and only a
-        # configured helper is worth the graph walk that finds its jobs.
-        if (getattr(probe, "ipv6", True) is False
-                and env.get("PROBE_V6_HELPER", "").strip()
-                and env.get("PROBE_V6_SSH_PORT")):
-            v6_map = {name: v6_bound_roots(configs[name], front) for name in sources if name in configs}
-            helper_jobs = [{"source": name, "config": configs[name], "roots": v6_map[name]}
-                           for name in sources if name in configs and v6_map[name]]
-            if helper_jobs:
-                helper_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-                helper_started = time.monotonic()
-                helper_future = helper_pool.submit(request_v6, helper_jobs, env)
+            if isinstance(probe, NativeProbe):
+                probe.baseline_ip = runner_exit_ip()
+                if not probe.baseline_ip:
+                    raise ProbeError("runner_baseline_failure")
+            else:
+                probe.baseline_ip = runner_exit_ip(transport)
         summary["phase"] = "measure"
         mark = time.monotonic()
         # One shared kernel for the whole round by default: 38 kernel starts
@@ -2490,28 +2320,13 @@ def run(env=None, transport=None, probe=None):
         # which froze every front-backed source's streak at zero forever. One
         # explicit measurement (health only, never published) makes attribution
         # possible; a dead front must never delete a node. The verdict is read
-        # after the helper merge, so a v6 front that the helper settled counts.
+        # from this host's IPv4 trace results only.
         front_measured = None
         if front is not None and not any(item.name == front_name for item in results):
             front_measured = front_health(front, probe)
         results.sort(key=lambda item: sources.index(item.name))
         summary["timings"]["measure_s"] = round(time.monotonic() - mark, 1)
-        # Join the helper only after the runner's own round is done. In the
-        # common case it finished during measurement, so this wait is ~0.
-        if helper_future is not None:
-            mark = time.monotonic()
-            report, answer = helper_future.result()
-            summary["timings"]["helper_wait_s"] = round(time.monotonic() - mark, 1)
-            summary["v6_helper"] = report
-            if answer is not None:
-                apply_v6(results, answer, configs, report)
-            # helper_s is the helper's own wall time, not extra wall time: it
-            # overlaps measure_s by design, so the phases no longer sum to
-            # total_s. helper_wait_s is what the runner actually blocked on.
-            summary["timings"]["helper_s"] = round(time.monotonic() - helper_started, 1)
-            helper_pool.shutdown(wait=False)
-        # Geolocation runs inside source_output's prefetch (runner round and
-        # helper rebuild alike); the resolver accumulates its own wall time.
+        # Metadata lookup time is recorded separately from trace measurement.
         summary["timings"]["geo_s"] = round(geo_naming.PREFETCH_SECONDS, 1)
         front_result = next((item for item in results if item.name == front_name), None)
         if front_result is not None:
@@ -2542,6 +2357,14 @@ def run(env=None, transport=None, probe=None):
             if item.content is not None:
                 private_write(candidates / source_file(item.name), item.content)
         private_write(output / "measurement.json", json_text(dict(summary, results=result_reports(results))))
+        # Raw node/exit details stay in the private output, never public logs
+        # or Actions caches. Each entry comes only from this round's curl.
+        exits = {item.name: [{"name": value.name, "ip": value.ip, "cc": value.cc,
+                              "http_version": value.http_version,
+                              "delay_ms": value.delay_ms}
+                             for value in item.measurements]
+                 for item in results}
+        private_write(output / "exit-ips.json", json_text(exits))
         if not any(not item.failed and item.alive > 0 and item.published > 0 for item in results):
             raise ProbeError("no_successful_roots")
         summary["phase"] = "publish"
